@@ -448,6 +448,19 @@ public class MechSystemSolver {
    double myStaticTikhonov = -1;  // tikhonov regularization parameter for static solves
    double myStaticTol = 1e-8;    // static solver tolerance (small displacement value per element)
    int myStaticIncrements = 20;  // number of load increments for static solve
+   private boolean myRejectInvalidStaticTrials = false;
+
+   /**
+    * Enables backtracking when a full static Newton trial produces an invalid
+    * mechanical state, such as an inverted FEM element.
+    */
+   public void setRejectInvalidStaticTrials (boolean enable) {
+      myRejectInvalidStaticTrials = enable;
+   }
+
+   public boolean getRejectInvalidStaticTrials() {
+      return myRejectInvalidStaticTrials;
+   }
 
    public void setParametricTargets (double s, double h) {
       // assumes that updateStateSizes() has been called
@@ -4115,10 +4128,12 @@ public class MechSystemSolver {
          // initial state
          mySys.getActivePosState (myQtmp);
          
-         // set state at q + Delta u
-         myQ.set(myQtmp);
-         mySys.addActivePosImpulse(myQ, 1, myU);
-         mySys.setActivePosState(myQ);
+         // Set the full Newton trial. If requested, an invalid trial will be
+         // rejected below and retried with a smaller displacement multiplier.
+         double maxAlpha = 1.0;
+         myQ.set (myQtmp);
+         mySys.addActivePosImpulse (myQ, maxAlpha, myU);
+         mySys.setActivePosState (myQ);
          
          // check if converged within tolerance
          if (myU.norm() <= utol) {
@@ -4143,14 +4158,35 @@ public class MechSystemSolver {
          
          // update forces at new position
          double R0 = myB.dot(myU);          // energy at alpha=0
-         mySys.updateForces (t1);
-         mySys.getActiveForces(myF);        // new forces at alpha=1
-         double R1 = myF.dot(myU)+cenergy;  // energy at alpha=1
+         if (myRejectInvalidStaticTrials) {
+            while (true) {
+               try {
+                  mySys.updateForces (t1);
+                  break;
+               }
+               catch (NumericalException e) {
+                  maxAlpha *= 0.5;
+                  if (maxAlpha < 1e-7) {
+                     // Restore the last valid state before reporting failure.
+                     mySys.setActivePosState (myQtmp);
+                     throw e;
+                  }
+                  myQ.set (myQtmp);
+                  mySys.addActivePosImpulse (myQ, maxAlpha, myU);
+                  mySys.setActivePosState (myQ);
+               }
+            }
+         }
+         else {
+            mySys.updateForces (t1);
+         }
+         mySys.getActiveForces(myF);        // forces at alpha=maxAlpha
+         double R1 = myF.dot(myU)+cenergy;  // energy at alpha=maxAlpha
          
          // use modified Golden section search to find optimal alpha
          // guaranteed to call R(alpha) last, which will populate myF and myQ
          double alpha = GoldenSectionSearch.minimize (
-            Ra, 0, R0, 1, R1, 1e-5, 0.75*Math.abs(R0));
+            Ra, 0, R0, maxAlpha, R1, 1e-5, 0.75*Math.abs(R0));
          
          if (alpha == 0) {
             break;
