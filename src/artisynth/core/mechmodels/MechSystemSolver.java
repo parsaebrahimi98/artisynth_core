@@ -449,6 +449,9 @@ public class MechSystemSolver {
    double myStaticTol = 1e-8;    // static solver tolerance (small displacement value per element)
    int myStaticIncrements = 20;  // number of load increments for static solve
    private boolean myRejectInvalidStaticTrials = false;
+   private double myLastStaticResidual = Double.POSITIVE_INFINITY;
+   private int myLastStaticIterations = 0;
+   private boolean myLastStaticConverged = false;
 
    /**
     * Enables backtracking when a full static Newton trial produces an invalid
@@ -460,6 +463,18 @@ public class MechSystemSolver {
 
    public boolean getRejectInvalidStaticTrials() {
       return myRejectInvalidStaticTrials;
+   }
+
+   public double getLastStaticResidual() {
+      return myLastStaticResidual;
+   }
+
+   public int getLastStaticIterations() {
+      return myLastStaticIterations;
+   }
+
+   public boolean getLastStaticConverged() {
+      return myLastStaticConverged;
    }
 
    public void setParametricTargets (double s, double h) {
@@ -4083,8 +4098,9 @@ public class MechSystemSolver {
 
       singleStepAuxComponents (t0, t1);
 
-      double FRES_TOL = 1e-8;
-      int MAX_ITER = 100;
+      double FRES_TOL = Double.parseDouble (
+         System.getProperty ("artisynth.staticResidualTolerance", "1e-8"));
+      int MAX_ITER = Integer.getInteger ("artisynth.staticMaxIterations", 100);
 
       int iter = 0;
 
@@ -4139,6 +4155,7 @@ public class MechSystemSolver {
          if (myU.norm() <= utol) {
             // compute contacts
             mySys.updateConstraints (t1, null, MechSystem.COMPUTE_CONTACTS);
+            fres = 0;
             break;
          } 
          
@@ -4220,15 +4237,27 @@ public class MechSystemSolver {
          //     maybe only apply if alpha is small and if error is sufficiently large
          mySys.updateConstraints (t1, null, MechSystem.COMPUTE_CONTACTS);
          if (myGsize > 0 || myNsize > 0) {
+            // Preserve the physical equilibrium multipliers.  The following
+            // zero-force KKT solve computes only a position correction and
+            // otherwise overwrites the multipliers exposed by the model.
+            VectorNd equilibriumLam = new VectorNd (myLam);
+            VectorNd equilibriumThe = new VectorNd (myThe);
             myB.setZero();  // zero-out forces
             KKTStaticFactorAndSolve(myU, myB, 0 /*no forces*/, /*tmp=*/myF);
             // myU should now move to constraint
             // add final position correction
             mySys.addActivePosImpulse (myQ, 1, myU);
             mySys.setActivePosState (myQ);
+            myLam.set (equilibriumLam);
+            myThe.set (equilibriumThe);
+            mySys.setBilateralForces (myLam, 1);
+            mySys.setUnilateralForces (myThe, 1);
          }
          ++iter;
       }
+      myLastStaticResidual = fres;
+      myLastStaticIterations = iter;
+      myLastStaticConverged = (fres <= FRES_TOL);
       maybeAccumulateConstraintForces();
       
       // System.out.println("exiting static solve");
