@@ -139,6 +139,7 @@ import maspack.render.GL.GLViewer;
 import maspack.render.Viewer;
 import maspack.widgets.GuiUtils;
 import maspack.render.GL.GLViewerFrame;
+import maspack.solvers.HybridSolvePolicy;
 import maspack.solvers.PardisoSolver;
 import maspack.solvers.SparseSolverId;
 import maspack.util.ClassFinder;
@@ -1702,6 +1703,10 @@ public class Main implements DriverInterface, ComponentChangeListener {
          hybridSolves = true;
       }
       MechSystemSolver.myDefaultHybridSolveP = hybridSolves;
+      if (hybridSolveCycle.value > 0) {
+         HybridSolvePolicy.setDefaultFixedCycleLength (
+            hybridSolveCycle.value);
+      }
 
       // number of CPU threads to use for the solver
       int numThreads = mySimulationPrefs.getNumSolverThreads();
@@ -1709,17 +1714,9 @@ public class Main implements DriverInterface, ComponentChangeListener {
          numThreads = numSolverThreads.value;
       }
       PardisoSolver.setDefaultNumThreads(numThreads);
-      
-      // display ill-conditioned solves
-      mySimulationSettings.setShowIllConditionedSolves (
-         mySimulationPrefs.getShowIllConditionedSolves());
 
-      // settings that are not in preferences:
-
-      // no-incompress-damping is probably obsolete:
-      FemModel3d.noIncompressStiffnessDamping = noIncompressDamping.value;
-
-      // matrix solver
+      // default matrix solver
+      SparseSolverId solverId = mySimulationPrefs.getMatrixSolver();
       if (matrixSolver.value != null) {
          SparseSolverId id =
             SparseSolverId.findAvailableDirectSolver (matrixSolver.value);
@@ -1729,9 +1726,19 @@ public class Main implements DriverInterface, ComponentChangeListener {
                " unavailable or unknown; ignoring");            
          }
          else {
-            MechSystemBase.setDefaultMatrixSolver (id);
+            solverId = id;
          }
       }
+      MechSystemBase.setDefaultMatrixSolver (solverId);
+      
+      // display ill-conditioned solves
+      mySimulationSettings.setShowIllConditionedSolves (
+         mySimulationPrefs.getShowIllConditionedSolves());
+
+      // settings that are not in preferences:
+
+      // no-incompress-damping is probably obsolete:
+      FemModel3d.noIncompressStiffnessDamping = noIncompressDamping.value;
 
       if (profileFactorSolve.value) {
          MechSystemSolver.setDefaultProfileFactorSolve (true);
@@ -2696,6 +2703,8 @@ public class Main implements DriverInterface, ComponentChangeListener {
       new BooleanHolder (false);
    protected static BooleanHolder enableHybridSolves =
       new BooleanHolder (false);
+   protected static IntHolder hybridSolveCycle =
+      new IntHolder (0);
    protected static IntHolder numSolverThreads =
       new IntHolder (-1);
    protected static StringHolder posCorrection = new StringHolder ();
@@ -2746,6 +2755,8 @@ public class Main implements DriverInterface, ComponentChangeListener {
    private void verifyNativeLibraries (boolean update) {
 
       LibraryInstaller installer = new LibraryInstaller();
+      installer.setLibDir (
+         ArtisynthPath.getHomeRelativeFile ("lib", ".").toString());
       File libFile = ArtisynthPath.getHomeRelativeFile ("lib/LIBRARIES", ".");
       if (!libFile.canRead()) {
          // error will have been printed by launcher, so no need to do so here
@@ -2764,6 +2775,9 @@ public class Main implements DriverInterface, ComponentChangeListener {
          int status = 0;
          try {
             status = installer.verifyNativeLibs (update);
+            // remove old versions after downloading, since removal
+            // requires the current version to be present
+            installer.removeOldNativeLibs();
          }
          catch (Exception e) {
             if (installer.isConnectionException (e)) {
@@ -2980,6 +2994,10 @@ public class Main implements DriverInterface, ComponentChangeListener {
       parser.addOption (
          "-enableHybridSolves %v #enable hybrid linear solves",
          enableHybridSolves);
+      parser.addOption (
+         "-hybridSolveCycle %d " +
+         "#fixed hybrid solve cycle length (for repeatability)",
+         hybridSolveCycle);
       parser.addOption (
          "-matrixSolver %s #default matrix solver (e.g., Pardiso, Mumps)",
          matrixSolver);
@@ -3871,8 +3889,15 @@ public class Main implements DriverInterface, ComponentChangeListener {
    }
 
    public void quit () {
-      dispose();
-      exit (0);
+      if (myRunningUnderMatlab) {
+         // if running under matlab, we don't want to exit the entire process, 
+         // so just dispose of resources. NOTE: this dispose call fails
+         // if the model is running
+         dispose();
+      }
+      else {
+         exit (0);
+      }
    }
 
    /**
@@ -5065,6 +5090,7 @@ public class Main implements DriverInterface, ComponentChangeListener {
       abortOnInvertedElems = new BooleanHolder (false);
       disableHybridSolves = new BooleanHolder (false);
       enableHybridSolves = new BooleanHolder (false);
+      hybridSolveCycle = new IntHolder (0);
       numSolverThreads = new IntHolder (-1);
       posCorrection = new StringHolder ();
       noIncompressDamping = new BooleanHolder (false);
