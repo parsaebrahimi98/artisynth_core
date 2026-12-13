@@ -448,10 +448,52 @@ public class MechSystemSolver {
    double myStaticTikhonov = -1;  // tikhonov regularization parameter for static solves
    double myStaticTol = 1e-8;    // static solver tolerance (small displacement value per element)
    int myStaticIncrements = 20;  // number of load increments for static solve
+   private double myStaticResidualTolerance = 1e-8;
+   private int myStaticMaxIterations = 100;
    private boolean myRejectInvalidStaticTrials = false;
    private double myLastStaticResidual = Double.POSITIVE_INFINITY;
    private int myLastStaticIterations = 0;
    private boolean myLastStaticConverged = false;
+
+   public enum StaticStopReason {
+      NOT_RUN, FAILED, FORCE_RESIDUAL, SMALL_DISPLACEMENT, NO_PROGRESS,
+      ITERATION_LIMIT
+   }
+
+   private StaticStopReason myLastStaticStopReason = StaticStopReason.NOT_RUN;
+
+   /** Returns the reason the last static line search stopped. */
+   public StaticStopReason getLastStaticStopReason() {
+      return myLastStaticStopReason;
+   }
+
+   /** Returns the relative force residual tolerance for static line search. */
+   public double getStaticResidualTolerance() {
+      return myStaticResidualTolerance;
+   }
+
+   /** Sets the relative force residual tolerance for static line search. */
+   public void setStaticResidualTolerance (double tolerance) {
+      if (!Double.isFinite (tolerance) || tolerance <= 0) {
+         throw new IllegalArgumentException (
+            "Static residual tolerance must be finite and positive");
+      }
+      myStaticResidualTolerance = tolerance;
+   }
+
+   /** Returns the Newton iteration limit for static line search. */
+   public int getStaticMaxIterations() {
+      return myStaticMaxIterations;
+   }
+
+   /** Sets the Newton iteration limit for static line search. */
+   public void setStaticMaxIterations (int maxIterations) {
+      if (maxIterations <= 0) {
+         throw new IllegalArgumentException (
+            "Static iteration limit must be positive");
+      }
+      myStaticMaxIterations = maxIterations;
+   }
 
    /**
     * Enables backtracking when a full static Newton trial produces an invalid
@@ -465,14 +507,20 @@ public class MechSystemSolver {
       return myRejectInvalidStaticTrials;
    }
 
+   /**
+    * Returns the residual reported by the last static line search, or positive
+    * infinity if the search has not completed or threw an exception.
+    */
    public double getLastStaticResidual() {
       return myLastStaticResidual;
    }
 
+   /** Returns the number of completed iterations in the last static line search. */
    public int getLastStaticIterations() {
       return myLastStaticIterations;
    }
 
+   /** Reports whether the last static line search completed and converged. */
    public boolean getLastStaticConverged() {
       return myLastStaticConverged;
    }
@@ -4092,15 +4140,19 @@ public class MechSystemSolver {
    
    public void staticLineSearch (
       double t0, double t1, StepAdjustment stepAdjust) {
+      myLastStaticResidual = Double.POSITIVE_INFINITY;
+      myLastStaticIterations = 0;
+      myLastStaticConverged = false;
+      myLastStaticStopReason = StaticStopReason.FAILED;
+      StaticStopReason stopReason = StaticStopReason.ITERATION_LIMIT;
 
       int vsize = updateStaticSolveStateSizes();
       myQtmp.setSize(myQ.size());
 
       singleStepAuxComponents (t0, t1);
 
-      double FRES_TOL = Double.parseDouble (
-         System.getProperty ("artisynth.staticResidualTolerance", "1e-8"));
-      int MAX_ITER = Integer.getInteger ("artisynth.staticMaxIterations", 100);
+      double FRES_TOL = myStaticResidualTolerance;
+      int MAX_ITER = myStaticMaxIterations;
 
       int iter = 0;
 
@@ -4151,13 +4203,25 @@ public class MechSystemSolver {
          mySys.addActivePosImpulse (myQ, maxAlpha, myU);
          mySys.setActivePosState (myQ);
          
-         // check if converged within tolerance
          if (myU.norm() <= utol) {
-            // compute contacts
+            // Evaluate force balance at the position returned by this search.
             mySys.updateConstraints (t1, null, MechSystem.COMPUTE_CONTACTS);
-            fres = 0;
+            mySys.updateForces (t1);
+            mySys.getActiveForces (myF);
+            updateConstraintMatrices (0, false);
+            if (myGsize > 0) {
+               mySys.getBilateralForces (myLam);
+               myGT.mulAdd (myF, myLam, vsize, myGsize);
+            }
+            if (myNsize > 0) {
+               mySys.getUnilateralForces (myThe);
+               myNT.mulAdd (myF, myThe, vsize, myNsize);
+            }
+            double forceNorm = myF.norm();
+            fres = forceNorm < 1e-16 ? 0 : forceNorm / f0;
+            stopReason = StaticStopReason.SMALL_DISPLACEMENT;
             break;
-         } 
+         }
          
          // energy due to constraints
          double cenergy = 0;            
@@ -4206,6 +4270,7 @@ public class MechSystemSolver {
             Ra, 0, R0, maxAlpha, R1, 1e-5, 0.75*Math.abs(R0));
          
          if (alpha == 0) {
+            stopReason = StaticStopReason.NO_PROGRESS;
             break;
          }
          if (first) {
@@ -4253,12 +4318,13 @@ public class MechSystemSolver {
             mySys.setBilateralForces (myLam, 1);
             mySys.setUnilateralForces (myThe, 1);
          }
-         ++iter;
+         myLastStaticIterations = ++iter;
       }
-      myLastStaticResidual = fres;
-      myLastStaticIterations = iter;
-      myLastStaticConverged = (fres <= FRES_TOL);
       maybeAccumulateConstraintForces();
+      myLastStaticResidual = fres;
+      myLastStaticConverged = Double.isFinite (fres) && fres <= FRES_TOL;
+      myLastStaticStopReason = stopReason == StaticStopReason.ITERATION_LIMIT &&
+         myLastStaticConverged ? StaticStopReason.FORCE_RESIDUAL : stopReason;
       
       // System.out.println("exiting static solve");
    }
