@@ -16,7 +16,12 @@ public abstract class IncompressibleMaterialBase extends FemMaterial {
 
    public enum BulkPotential {
       QUADRATIC,
-      LOGARITHMIC
+      LOGARITHMIC,
+      /**
+       * Quadratic in J with a logarithmic term (Simo-Taylor, 1991).
+       * U(J) = K/4 (J^2 - 1 - 2 ln J).
+       */
+      QUADRATIC_LOGARITHMIC
    };
 
    private double myBulkModulus = DEFAULT_BULK_MODULUS; // bulk modulus
@@ -121,6 +126,9 @@ public abstract class IncompressibleMaterialBase extends FemMaterial {
          case LOGARITHMIC: {
             return K*(1-Math.log(J))/(J*J);
          }
+         case QUADRATIC_LOGARITHMIC: {
+            return K/2*(1 + 1/(J*J));
+         }
          default: {
             throw new InternalErrorException (
                "Unimplemented potential " + myBulkPotential);
@@ -143,6 +151,9 @@ public abstract class IncompressibleMaterialBase extends FemMaterial {
          }
          case LOGARITHMIC: {
             return K*(Math.log(J))/J;
+         }
+         case QUADRATIC_LOGARITHMIC: {
+            return K/2*(J - 1/J);
          }
          default: {
             throw new InternalErrorException (
@@ -167,6 +178,9 @@ public abstract class IncompressibleMaterialBase extends FemMaterial {
          case LOGARITHMIC: {
             double logJ = Math.log(J);
             return K*logJ*logJ/2;
+         }
+         case QUADRATIC_LOGARITHMIC: {
+            return K/2*((J-1)*(J+1)/2 - Math.log(J));
          }
          default: {
             throw new InternalErrorException (

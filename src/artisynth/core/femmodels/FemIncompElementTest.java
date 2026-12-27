@@ -68,13 +68,34 @@ public class FemIncompElementTest extends UnitTest {
       double J = lx*ly*lz;
       double I1 = lx*lx + ly*ly + lz*lz;
       double x = Math.pow (J, -2.0/3.0)*I1 - 3;
-      double U = (pot == BulkPotential.QUADRATIC ?
-         K*(J-1)*(J-1)/2 : K*Math.log(J)*Math.log(J)/2);
+      double U;
+      switch (pot) {
+         case QUADRATIC:
+            U = K*(J-1)*(J-1)/2;
+            break;
+         case LOGARITHMIC:
+            U = K*Math.log(J)*Math.log(J)/2;
+            break;
+         case QUADRATIC_LOGARITHMIC:
+            U = K/4*(J*J - 1 - 2*Math.log(J));
+            break;
+         default:
+            throw new IllegalArgumentException (pot.toString());
+      }
       return C1*x + C2*x*x + U;
    }
 
    double analyticPressure (double J, BulkPotential pot) {
-      return (pot == BulkPotential.QUADRATIC ? K*(J-1) : K*Math.log(J)/J);
+      switch (pot) {
+         case QUADRATIC:
+            return K*(J-1);
+         case LOGARITHMIC:
+            return K*Math.log(J)/J;
+         case QUADRATIC_LOGARITHMIC:
+            return K*(J*J - 1)/(2*J);
+         default:
+            throw new IllegalArgumentException (pot.toString());
+      }
    }
 
    void testElement (
@@ -124,6 +145,7 @@ public class FemIncompElementTest extends UnitTest {
          "wedge", "quadwedge", "pyramid", "quadpyramid" };
       double[][] stretches = {
          { 1/Math.sqrt(1.2), 1/Math.sqrt(1.2), 1.2 }, // isochoric
+         { 1, 1, 0.8 },                                // J = 0.8
          { 1, 1, 1.2 } };                              // J = 1.2
       for (String type : types) {
          for (double[] s : stretches) {
