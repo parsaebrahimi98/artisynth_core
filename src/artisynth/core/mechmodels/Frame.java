@@ -199,6 +199,17 @@ public class Frame extends DynamicComponentBase
       setPose (X);
    }
 
+   /**
+    * Creates a named frame with a specified pose.
+    *
+    * @param name name of the frame
+    * @param X pose of the frame, in world coordinates
+    */
+   public Frame (String name, RigidTransform3d X) {
+      this (X);
+      setName (name);
+   }
+
    public Wrench getForce() {
       return myForce;
    }
@@ -757,7 +768,7 @@ public class Frame extends DynamicComponentBase
          PropertyUtils.propagateValue (
             this, "frameDamping", d, myFrameDampingMode);
       if (hadZeroValue != (myFrameDamping == 0)) {
-         // return value of hasForces() will be changed
+         // active Jacobian status will be changed
          notifyParentOfChange (
             StructureChangeEvent.defaultStateNotChangedEvent); 
       }
@@ -773,7 +784,7 @@ public class Frame extends DynamicComponentBase
          PropertyUtils.setModeAndUpdate (
             this, "frameDamping", myFrameDampingMode, mode);
       if (hadZeroValue != (myFrameDamping == 0)) {
-         // return value of hasForces() will be changed
+         // active Jacobian status will be changed
          notifyParentOfChange (
             StructureChangeEvent.defaultStateNotChangedEvent); 
       }
@@ -790,7 +801,7 @@ public class Frame extends DynamicComponentBase
          PropertyUtils.propagateValue (
             this, "rotaryDamping", d, myRotaryDampingMode);
       if (hadZeroValue != (myRotaryDamping == 0)) {
-         // return value of hasForces() will be changed
+         // active Jacobian status will be changed
          notifyParentOfChange (
             StructureChangeEvent.defaultStateNotChangedEvent); 
       }
@@ -806,14 +817,10 @@ public class Frame extends DynamicComponentBase
          PropertyUtils.setModeAndUpdate (
             this, "rotaryDamping", myRotaryDampingMode, mode);
       if (hadZeroValue != (myRotaryDamping == 0)) {
-         // return value of hasForces() will be changed
+         // active Jacobian status will be changed
          notifyParentOfChange (
             StructureChangeEvent.defaultStateNotChangedEvent); 
       }
-   }
-
-   public boolean hasForce() {
-      return (myRotaryDamping != 0 || myFrameDamping != 0);
    }
 
    /* ======== Renderable implementation ======= */
@@ -937,7 +944,11 @@ public class Frame extends DynamicComponentBase
    }
 
    public void addSolveBlocks (SparseNumberedBlockMatrix S) {
-      // nothing to do, block will already have been added
+      // no blocks to add (diagonal block will already have been added);
+      // just set active Jacobian if needed
+      if (myFrameDamping != 0 || myRotaryDamping != 0) {
+         setActiveJacobian (true);
+      }
    }
 
    public int getJacobianType() {

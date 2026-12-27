@@ -477,6 +477,7 @@ public class Launcher {
       if (libFile != null) {
          installer.clearNativeLibs();
          boolean allOK = true;
+         boolean cancelled = false;
          int retval = 0;
          try {
             if ((retval = installer.verifyJars (update)) == -1) {
@@ -497,9 +498,13 @@ public class Launcher {
             installer.removeOldJars();
          }
          catch (Exception e) {
-            if (installer.isConnectionException (e)) {
+            if (e instanceof FileTransferCancelledException) {
+               System.out.println ("Library update cancelled");
+               cancelled = true;
+            }
+            else if (installer.isConnectionException (e)) {
                System.out.println (
-                  "ERROR: can't connect to ArtiSynth server: "
+                  "ERROR: can't connect to library server: "
                   +e.getMessage());
             }
             else {
@@ -508,7 +513,7 @@ public class Launcher {
             }
             allOK = false;
          }
-         if (!allOK) {
+         if (!allOK && !cancelled) {
             System.out.println (
                "WARNING: Can't find or install all required libraries");
          }

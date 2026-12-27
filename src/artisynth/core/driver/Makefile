@@ -6,7 +6,9 @@ JAVA_SUBDIRS =
 PACKAGE_JAVA_FILES = 
 
 JAVA_TEST_PROGRAMS = \
-	RootModelManagerTest
+	RootModelManagerTest \
+	LibraryInstallerTest \
+	OnDemandLibrariesTest
 
 default: build
 

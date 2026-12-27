@@ -12,7 +12,10 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.BufferedReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.security.CodeSource;
 import java.util.Collections;
 import java.util.HashMap;
@@ -22,15 +25,17 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import maspack.crypt.Hasher;
 import maspack.fileutil.DefaultConsoleFileTransferListener;
 import maspack.fileutil.FileManager;
+import maspack.fileutil.FileTransferCancelledException;
+import maspack.fileutil.FileTransferConnectionException;
 import maspack.fileutil.FileTransferListener;
 import maspack.fileutil.NativeLibraryManager;
 import maspack.fileutil.NativeLibraryManager.SystemType;
 import maspack.fileutil.uri.URIx;
 import maspack.fileutil.uri.URIxSyntaxException;
 import maspack.util.Logger.LogLevel;
-import maspack.util.ReaderTokenizer;
  
 /**
  * Class to installer Artisynth libraries (both jar files and native binaries).
@@ -44,10 +49,125 @@ import maspack.util.ReaderTokenizer;
  * lib/OBSOLETE, so that they are removed along with older versions of the
  * current libraries (see {@link #removeOldJars} and {@link
  * #removeOldNativeLibs}).
+ *
+ * <p>Entries in the library list can carry attributes (see {@link
+ * LibraryEntry}), which can mark a jar file as <i>on demand</i> (installed
+ * only when code asks for it), give it a source other than the ArtiSynth
+ * file server (such as Maven Central), and pin its SHA-256 hash.
+ *
+ * <p>Dependencies: this class is packaged, together with its nested
+ * classes, into bin/libraryInstaller.jar by bin/buildLibraryInstallerJar, so
+ * that libraries can be installed before ArtiSynth is compiled. It must
+ * therefore depend only on the classes that script includes (mainly
+ * maspack.fileutil, maspack.crypt and a few maspack.util classes), plus
+ * vfs2.jar. In particular, it should not use GUI code such as
+ * maspack.widgets: progress reporting should be done through a {@link
+ * FileTransferListener} supplied by the caller. Any code that needs other
+ * classes should be placed in a separate top-level class.
  */
 public class LibraryInstaller {
 
+   /**
+    * Default Maven repository used for entries with a {@code maven}
+    * attribute.
+    */
+   public static final String DEFAULT_MAVEN_REPOSITORY =
+      "https://repo1.maven.org/maven2/";
+
    private static String myRemoteSource = null;
+   private static String myMavenRepository = DEFAULT_MAVEN_REPOSITORY;
+
+   /**
+    * Describes an entry in the library list, together with its optional
+    * attributes. Attributes follow the library name and have the form
+    * {@code key=value}, except for {@code ondemand}, which is a bare
+    * keyword:
+    *
+    * <dl>
+    * <dt>{@code link=<name>}</dt>
+    * <dd>native libraries only: makes the library available under the
+    * system-specific file name {@code <name>}.</dd>
+    * <dt>{@code ondemand}</dt>
+    * <dd>jar files with a system specifier only: the file is not installed
+    * when libraries are verified, but only when code requests it. If it is
+    * present, it is updated and its older versions removed like those of any
+    * other entry.</dd>
+    * <dt>{@code maven=<groupId>}</dt>
+    * <dd>jar files only: the file is obtained from a Maven repository (Maven
+    * Central by default), with the artifact id, version and classifier
+    * taken from the file name, which must have the Maven form
+    * {@code <artifactId>-<version>[-<classifier>].jar}.</dd>
+    * <dt>{@code url=<url>}</dt>
+    * <dd>jar files only: the file is obtained from {@code <url>}.</dd>
+    * <dt>{@code sha256=<hash>}</dt>
+    * <dd>jar files only: the file's SHA-256 hash, as 64 hex digits. A
+    * downloaded file is checked against it, and an existing file is updated
+    * if it does not match. Required with {@code maven} or {@code url}.</dd>
+    * </dl>
+    */
+   public static class LibraryEntry {
+      String myName;
+      SystemType mySysType;
+      String myLinkName;
+      boolean myOnDemand;
+      String myMavenGroup;
+      String myUrl;
+      String mySha256;
+
+      LibraryEntry (String name) {
+         myName = name;
+      }
+
+      /**
+       * Returns the library name.
+       */
+      public String getName() {
+         return myName;
+      }
+
+      /**
+       * Returns the system specifier, or {@code null} if there is none.
+       */
+      public SystemType getSystemType() {
+         return mySysType;
+      }
+
+      /**
+       * Returns the link name, or {@code null} if there is none.
+       */
+      public String getLinkName() {
+         return myLinkName;
+      }
+
+      /**
+       * Returns {@code true} if the library is installed on demand.
+       */
+      public boolean isOnDemand() {
+         return myOnDemand;
+      }
+
+      /**
+       * Returns the Maven group id, or {@code null} if there is none.
+       */
+      public String getMavenGroup() {
+         return myMavenGroup;
+      }
+
+      /**
+       * Returns the explicit source URL, or {@code null} if there is none.
+       */
+      public String getUrl() {
+         return myUrl;
+      }
+
+      /**
+       * Returns the pinned SHA-256 hash, in lower case hex, or {@code null}
+       * if there is none.
+       */
+      public String getSha256() {
+         return mySha256;
+      }
+   }
 
    private static String SEP = File.separator;
    private static String PSEP = File.pathSeparator;
@@ -72,6 +192,9 @@ public class LibraryInstaller {
    // jar files in the library list that have no system specifier, in the
    // order listed. These form the classpath (see bin/makeClasspath).
    protected LinkedList<String> myClasspathJarnames = new LinkedList<String>();
+   // entries of the library list for the current system, by name
+   protected HashMap<String,LibraryEntry> myEntries =
+      new HashMap<String,LibraryEntry>();
 
    // obsolete jar files and native libraries for the current system
    protected LinkedList<String> myObsoleteJarnames = new LinkedList<String>();
@@ -92,6 +215,44 @@ public class LibraryInstaller {
          }
       }
       myRemoteSource = source;
+   }
+
+   /**
+    * Returns the Maven repository used for entries with a {@code maven}
+    * attribute.
+    */
+   public static String getMavenRepository () {
+      return myMavenRepository;
+   }
+
+   /**
+    * Sets the Maven repository used for entries with a {@code maven}
+    * attribute. The default is {@link #DEFAULT_MAVEN_REPOSITORY}.
+    */
+   public static void setMavenRepository (String repo) {
+      if (repo == null) {
+         repo = DEFAULT_MAVEN_REPOSITORY;
+      }
+      else {
+         try {
+            new URIx (repo);
+         }
+         catch (URIxSyntaxException e) {
+            throw new IllegalArgumentException ("Malformed URI: " + repo);
+         }
+         if (!repo.endsWith ("/")) {
+            repo += "/";
+         }
+      }
+      myMavenRepository = repo;
+   }
+
+   /**
+    * Returns the library list entry for the library {@code name}, if it
+    * was read for the current system, or {@code null} otherwise.
+    */
+   public LibraryEntry getEntry (String name) {
+      return myEntries.get (name);
    }
 
    public void addLibrary (String libName) {
@@ -356,8 +517,12 @@ public class LibraryInstaller {
          }
       }
       catch (Exception e) {
-         if (installer.isConnectionException(e)) {
-            System.out.println (e.getMessage());
+         if (installer.isConnectionException(e) ||
+             e instanceof IOException ||
+             e instanceof FileTransferCancelledException) {
+            // expected kinds of failure, such as an unreadable LIBRARIES
+            // file, for which a stack trace is just noise
+            System.out.println ("Error: "+messageOf(e));
          }
          else {
             e.printStackTrace();
@@ -388,8 +553,10 @@ public class LibraryInstaller {
    public int verifyNativeLibs (boolean updateLibs) throws Exception {
       boolean allOK = true;
       int numDownloads = 0;
-      NativeLibraryManager.setLibDir (myLibDir.toString());
       if (myLibnames.size() > 0) {
+         // only set when needed, since it creates the system's native
+         // library folder (e.g., lib/Windows64)
+         NativeLibraryManager.setLibDir (myLibDir.toString());
          int oldFlags = NativeLibraryManager.getFlags();
          int newFlags = NativeLibraryManager.VERBOSE;
          if (updateLibs) {
@@ -411,7 +578,7 @@ public class LibraryInstaller {
                   throw e;
                }
                System.out.println ("Error installing or updating "+libname+":");
-               System.out.println (e.getMessage());
+               System.out.println (messageOf (e));
                allOK = false;
             }
          }
@@ -420,14 +587,96 @@ public class LibraryInstaller {
       return allOK ? numDownloads : -1;
    }
 
+   /**
+    * Returns {@code true} if {@code e} indicates that a server could not be
+    * reached or did not respond properly, i.e., if it or an exception in its
+    * cause chain is a {@link FileTransferConnectionException}. Such failures
+    * usually affect every file, so library installation stops when one
+    * occurs.
+    */
    public boolean isConnectionException (Exception e) {
-      if (e.getMessage() != null &&
-          e.getMessage().contains ("internet connection")) {
-         return true;
+      return FileTransferConnectionException.find (e) != null;
+   }
+
+   /**
+    * Creates a FileManager for downloading jar files into the library
+    * folder, reporting progress to {@code listener}.
+    */
+   private FileManager createFileManager (FileTransferListener listener) {
+      FileManager grabber = new FileManager();
+      // INFO omits FileManager's debug messages, such as "Downloading
+      // file <url> to <path>", which duplicate the listener's messages
+      grabber.setVerbosityLevel (LogLevel.INFO);
+      if (listener != null) {
+         grabber.addTransferListener(listener);
       }
-      else {
+      grabber.getTransferMonitor().setPollSleep(100);  // 100ms
+      grabber.setDownloadDir (myLibDir);
+      grabber.setRemoteSource (myRemoteSource);
+      return grabber;
+   }
+
+   /**
+    * Returns the entries of the on-demand jar files in the library list
+    * for the current system, in the order they were listed.
+    *
+    * @return on-demand entries for the current system
+    */
+   public List<LibraryEntry> getOnDemandEntries() {
+      LinkedList<LibraryEntry> entries = new LinkedList<>();
+      for (String jarname : myJarnames) {
+         LibraryEntry entry = myEntries.get (jarname);
+         if (entry != null && entry.isOnDemand()) {
+            entries.add (entry);
+         }
+      }
+      return entries;
+   }
+
+   /**
+    * Returns {@code true} if the jar file {@code jarname} is present in the
+    * library folder and, if its entry has a pinned SHA-256 hash, matches
+    * that hash. No server is contacted.
+    *
+    * @param jarname name of the jar file
+    * @return {@code true} if the jar file is present and valid
+    */
+   public boolean jarIsPresent (String jarname) throws IOException {
+      File jfile = new File (myLibDir, jarname);
+      if (!jfile.isFile()) {
          return false;
       }
+      LibraryEntry entry = myEntries.get (jarname);
+      if (entry != null && entry.getSha256() != null) {
+         return Hasher.sha256 (jfile).equalsIgnoreCase (entry.getSha256());
+      }
+      return true;
+   }
+
+   /**
+    * Downloads the jar file {@code jarname}, which should be in the library
+    * list, into the library folder, replacing any existing copy. Older
+    * versions of it are then removed. This is used to install on-demand
+    * jar files.
+    *
+    * <p>The download can be cancelled by interrupting the calling thread,
+    * in which case a {@link FileTransferCancelledException} is thrown.
+    * Connection and server failures are reported by exceptions that
+    * contain a {@link FileTransferConnectionException} (see {@link
+    * #isConnectionException}).
+    *
+    * @param jarname name of the jar file
+    * @param listener if not {@code null}, receives progress events
+    * (which are sent from a different thread)
+    */
+   public void installJar (String jarname, FileTransferListener listener)
+      throws Exception {
+      if (!myJarnames.contains (jarname)) {
+         throw new IllegalArgumentException (
+            "Jar file "+jarname+" is not in the library list");
+      }
+      downloadJar (createFileManager (listener), jarname);
+      removeOldJars();
    }
 
    /**
@@ -442,57 +691,232 @@ public class LibraryInstaller {
       boolean allOK = true;
       int numDownloads = 0;
       if (myJarnames.size() > 0) {
-         FileManager grabber = new FileManager();
-         // INFO omits FileManager's debug messages, such as "Downloading
-         // file <url> to <path>", which duplicate the listener's messages
-         grabber.setVerbosityLevel (LogLevel.INFO);
-         FileTransferListener listener =
-            new DefaultConsoleFileTransferListener();
-         grabber.addTransferListener(listener);
-         grabber.getTransferMonitor().setPollSleep(100);  // 100ms
-         grabber.setDownloadDir (myLibDir);
-         grabber.setRemoteSource (myRemoteSource);
-         int options = (updateLibs ? FileManager.CHECK_HASH : 0);
+         FileManager grabber =
+            createFileManager (new DefaultConsoleFileTransferListener());
          for (String jarname : myJarnames) {
             File jfile = new File (myLibDir, jarname);
+            LibraryEntry entry = myEntries.get (jarname);
             if (!jfile.exists()) {
+               if (entry != null && entry.isOnDemand()) {
+                  continue; // installed only when requested
+               }
                try {
-                  grabber.getRemote (jarname);
+                  downloadJar (grabber, jarname);
                   numDownloads++;
                   System.out.println (
                      "Downloaded jar file "+displayName(jfile));
                }
                catch (Exception e) {
-                  if (isConnectionException (e)) {
+                  if (isConnectionException (e) ||
+                      e instanceof FileTransferCancelledException) {
                      throw e;
                   }
                   System.out.println (
                      "Failed to download jar file "+displayName(jfile)+":");
-                  System.out.println (e.getMessage());
+                  System.out.println (messageOf (e));
                   allOK = false;
                }
             }
             else if (updateLibs) {
                try {
-                  if (!grabber.equalsHash (jarname)) {
-                     grabber.getRemote (jarname);
+                  if (!jarIsCurrent (grabber, jarname)) {
+                     downloadJar (grabber, jarname);
                      numDownloads++;
                   }
                   System.out.println (
                      "Updated jar file "+displayName(jfile));
                }
                catch (Exception e) {
-                  if (isConnectionException (e)) {
+                  if (isConnectionException (e) ||
+                      e instanceof FileTransferCancelledException) {
                      throw e;
                   }
                   System.out.println (
                      "Failed to update jar file "+displayName(jfile)+":");
-                  System.out.println (e.getMessage());
+                  System.out.println (messageOf (e));
                }
             }
          }
       }
       return allOK ? numDownloads : -1;
+   }
+
+   /**
+    * Returns {@code true} if the jar file {@code jarname} in the library
+    * folder is current. If its entry has a pinned SHA-256 hash, the file's
+    * hash is compared with it; otherwise, its SHA-1 hash is compared with
+    * that of the file on the ArtiSynth file server.
+    */
+   private boolean jarIsCurrent (FileManager grabber, String jarname)
+      throws IOException {
+      LibraryEntry entry = myEntries.get (jarname);
+      if (entry != null && entry.getSha256() != null) {
+         String hash = Hasher.sha256 (new File (myLibDir, jarname));
+         return hash.equalsIgnoreCase (entry.getSha256());
+      }
+      else {
+         return grabber.equalsHash (jarname);
+      }
+   }
+
+   /**
+    * Returns the URL from which the jar file {@code jarname} is obtained:
+    * the URL given by its {@code url} attribute, the Maven repository URL
+    * implied by its {@code maven} attribute, or the file's URL on the remote
+    * source (normally the ArtiSynth file server).
+    */
+   public String getSourceUrl (String jarname) {
+      LibraryEntry entry = myEntries.get (jarname);
+      if (entry != null && entry.getUrl() != null) {
+         return entry.getUrl();
+      }
+      else if (entry != null && entry.getMavenGroup() != null) {
+         return getMavenUrl (entry.getMavenGroup(), jarname);
+      }
+      else {
+         String src = myRemoteSource;
+         return (src.endsWith ("/") ? src : src+"/") + jarname;
+      }
+   }
+
+   /**
+    * Downloads the jar file {@code jarname} into the library folder. If its
+    * entry has a pinned SHA-256 hash, the file is downloaded to a temporary
+    * file, which is moved into place only if its hash matches.
+    */
+   private void downloadJar (FileManager grabber, String jarname)
+      throws Exception {
+      LibraryEntry entry = myEntries.get (jarname);
+      if (entry == null || entry.getSha256() == null) {
+         grabber.getRemote (jarname);
+         return;
+      }
+      String url = getSourceUrl (jarname);
+      File jfile = new File (myLibDir, jarname);
+      // absolute, since FileManager resolves relative files against its
+      // download folder
+      File tmp = new File (myLibDir, jarname+".download").getAbsoluteFile();
+      try {
+         grabber.getRemote (tmp, new URIx (url));
+         String hash = Hasher.sha256 (tmp);
+         if (!hash.equalsIgnoreCase (entry.getSha256())) {
+            throw new IOException (
+               "SHA-256 hash of "+url+" does not match the library list");
+         }
+         try {
+            try {
+               Files.move (
+                  tmp.toPath(), jfile.toPath(),
+                  StandardCopyOption.ATOMIC_MOVE,
+                  StandardCopyOption.REPLACE_EXISTING);
+            }
+            catch (AtomicMoveNotSupportedException e) {
+               Files.move (
+                  tmp.toPath(), jfile.toPath(),
+                  StandardCopyOption.REPLACE_EXISTING);
+            }
+         }
+         catch (java.nio.file.FileSystemException e) {
+            // the message of these exceptions usually gives only the file
+            // names, so describe the failure instead
+            throw new IOException (
+               "Can't replace "+displayName(jfile)+": "+fileErrorReason(e), e);
+         }
+      }
+      finally {
+         tmp.delete(); // no effect if moved
+      }
+   }
+
+   /**
+    * Returns the reason for a {@code java.nio.file.FileSystemException}. Its
+    * message usually gives only the file names involved, and the reason is
+    * often {@code null}; in particular, on Windows, replacing a file that is
+    * open in another program gives an {@code AccessDeniedException} with no
+    * reason.
+    */
+   static String fileErrorReason (java.nio.file.FileSystemException e) {
+      if (e.getReason() != null) {
+         return e.getReason();
+      }
+      else if (e instanceof AccessDeniedException) {
+         return "access denied (it may be in use by another program)";
+      }
+      else {
+         return e.getClass().getSimpleName();
+      }
+   }
+
+   /**
+    * Returns the message of an exception for printing, or its class name if
+    * it has no message.
+    */
+   static String messageOf (Throwable e) {
+      if (e instanceof java.nio.file.FileSystemException) {
+         java.nio.file.FileSystemException fe =
+            (java.nio.file.FileSystemException)e;
+         return fe.getMessage() + ": " + fileErrorReason (fe);
+      }
+      return e.getMessage() != null ? e.getMessage() : e.toString();
+   }
+
+   /**
+    * Splits a jar file name of the form {@code
+    * <artifactId>-<version>[-<classifier>].jar} into its Maven artifact id,
+    * version and classifier, where the version is found as described for
+    * {@link #getJarStem}. The classifier is {@code null} if there is none.
+    *
+    * @return artifact id, version and classifier, or {@code null} if the
+    * name has no version
+    */
+   static String[] getMavenCoordinates (String jarname) {
+      String name = jarname;
+      if (name.endsWith (".jar")) {
+         name = name.substring (0, name.length()-4);
+      }
+      String[] fields = name.split ("-", -1);
+      int i0 = 1;
+      while (i0 < fields.length && !fields[i0].matches ("[0-9][0-9.]*")) {
+         i0++;
+      }
+      if (i0 == fields.length) {
+         return null;
+      }
+      int i1 = i0+1;
+      while (i1 < fields.length && fields[i1].matches ("[0-9][0-9.]*")) {
+         i1++;
+      }
+      String[] coords = new String[3];
+      coords[0] = joinFields (fields, 0, i0);
+      coords[1] = joinFields (fields, i0, i1);
+      coords[2] = (i1 < fields.length ?
+                   joinFields (fields, i1, fields.length) : null);
+      return coords;
+   }
+
+   private static String joinFields (String[] fields, int i0, int i1) {
+      StringBuilder sb = new StringBuilder();
+      for (int i=i0; i<i1; i++) {
+         if (i > i0) {
+            sb.append ('-');
+         }
+         sb.append (fields[i]);
+      }
+      return sb.toString();
+   }
+
+   /**
+    * Returns the URL of a jar file in the Maven repository (see {@link
+    * #setMavenRepository}), given its group id and file name.
+    */
+   static String getMavenUrl (String groupId, String jarname) {
+      String[] coords = getMavenCoordinates (jarname);
+      if (coords == null) {
+         throw new IllegalArgumentException (
+            "Jar file name '"+jarname+"' has no version");
+      }
+      return (myMavenRepository + groupId.replace ('.', '/') + "/" +
+              coords[0] + "/" + coords[1] + "/" + jarname);
    }
 
    /**
@@ -510,32 +934,13 @@ public class LibraryInstaller {
     * {@code jython}.
     */
    static String getJarStem (String jarname) {
-      String name = jarname;
-      if (name.endsWith (".jar")) {
-         name = name.substring (0, name.length()-4);
+      String[] coords = getMavenCoordinates (jarname);
+      if (coords == null) {
+         // no version information
+         return (jarname.endsWith (".jar") ?
+                 jarname.substring (0, jarname.length()-4) : jarname);
       }
-      String[] fields = name.split ("-", -1);
-      int i0 = 1;
-      while (i0 < fields.length && !fields[i0].matches ("[0-9][0-9.]*")) {
-         i0++;
-      }
-      if (i0 == fields.length) {
-         return name; // no version information
-      }
-      int i1 = i0+1;
-      while (i1 < fields.length && fields[i1].matches ("[0-9][0-9.]*")) {
-         i1++;
-      }
-      StringBuilder stem = new StringBuilder();
-      for (int i=0; i<fields.length; i++) {
-         if (i < i0 || i >= i1) {
-            if (stem.length() > 0) {
-               stem.append ('-');
-            }
-            stem.append (fields[i]);
-         }
-      }
-      return stem.toString();
+      return coords[2] != null ? coords[0]+"-"+coords[2] : coords[0];
    }
 
    /**
@@ -682,26 +1087,35 @@ public class LibraryInstaller {
 
 
 
-   protected void maybeAddLibrary (
+   /**
+    * Adds a library from the library list if it is required for the current
+    * system.
+    *
+    * @return {@code true} if the library was added
+    */
+   protected boolean maybeAddLibrary (
       String libName, SystemType sysType, String linkName) {
 
       if (sysType != null) {
          if (!NativeLibraryManager.getSystemType().isInstanceOf (sysType)) {
-            return;
+            return false;
          }
       }
       if (!libName.endsWith (".jar")) {
          if (NativeLibraryManager.libraryMatchesSystem (libName)) {
             addLibrary (libName, linkName);
+            return true;
          }
          else if (sysType != null) {
             System.out.println (
                "Warning: library "+libName+
                " does not match system "+sysType+", ignoring");
          }
+         return false;
       }
       else {
          addLibrary (libName);         
+         return true;
       }
    }
 
@@ -733,53 +1147,178 @@ public class LibraryInstaller {
       }
    }
 
-   protected void readLine (ReaderTokenizer rtok, boolean obsolete)
+   /**
+    * Returns {@code true} if a token of a library list line is an
+    * attribute: either the keyword {@code ondemand}, or of the form {@code
+    * key=value}.
+    */
+   private static boolean isAttribute (String tok) {
+      return tok.equals ("ondemand") || tok.indexOf ('=') > 0;
+   }
+
+   /**
+    * Parses an attribute token and stores its value in {@code entry}.
+    */
+   private void parseAttribute (LibraryEntry entry, String tok, int lineno)
       throws IOException {
+      if (tok.equals ("ondemand")) {
+         if (entry.myOnDemand) {
+            throw new IOException (
+               "Repeated attribute 'ondemand', line "+lineno);
+         }
+         entry.myOnDemand = true;
+         return;
+      }
+      int idx = tok.indexOf ('=');
+      String key = tok.substring (0, idx);
+      String value = tok.substring (idx+1);
+      if (value.length() == 0) {
+         throw new IOException (
+            "Missing value for attribute '"+key+"', line "+lineno);
+      }
+      String prev;
+      if (key.equals ("link")) {
+         prev = entry.myLinkName;
+         entry.myLinkName = value;
+      }
+      else if (key.equals ("maven")) {
+         if (!value.matches ("[A-Za-z0-9_.\\-]+")) {
+            throw new IOException (
+               "Invalid Maven group id '"+value+"', line "+lineno);
+         }
+         prev = entry.myMavenGroup;
+         entry.myMavenGroup = value;
+      }
+      else if (key.equals ("url")) {
+         try {
+            if (new URIx (value).isRelative()) {
+               throw new URIxSyntaxException ("relative URL");
+            }
+         }
+         catch (URIxSyntaxException e) {
+            throw new IOException (
+               "Invalid URL '"+value+"', line "+lineno);
+         }
+         prev = entry.myUrl;
+         entry.myUrl = value;
+      }
+      else if (key.equals ("sha256")) {
+         if (!value.matches ("[0-9a-fA-F]{64}")) {
+            throw new IOException (
+               "Invalid SHA-256 hash '"+value+
+               "' (expected 64 hex digits), line "+lineno);
+         }
+         prev = entry.mySha256;
+         entry.mySha256 = value.toLowerCase();
+      }
+      else if (key.equals ("ondemand")) {
+         throw new IOException (
+            "Attribute 'ondemand' takes no value, line "+lineno);
+      }
+      else {
+         throw new IOException (
+            "Unknown attribute '"+key+"', line "+lineno);
+      }
+      if (prev != null) {
+         throw new IOException (
+            "Repeated attribute '"+key+"', line "+lineno);
+      }
+   }
+
+   /**
+    * Checks the attributes of a library list entry for consistency.
+    */
+   private void checkAttributes (LibraryEntry entry, int lineno)
+      throws IOException {
+      String name = entry.myName;
+      boolean isJar = name.endsWith (".jar");
+      if (entry.myLinkName != null) {
+         if (isJar) {
+            throw new IOException (
+               "Link not allowed for '"+name+"', line "+lineno);
+         }
+         if (!NativeLibraryManager.isValidLinkName (name, entry.myLinkName)) {
+            throw new IOException (
+               "Invalid link name '"+entry.myLinkName+"' for library '"+name+
+               "', line "+lineno);
+         }
+      }
+      String jarAttr = null;
+      if (entry.myOnDemand) {
+         jarAttr = "ondemand";
+      }
+      else if (entry.myMavenGroup != null) {
+         jarAttr = "maven";
+      }
+      else if (entry.myUrl != null) {
+         jarAttr = "url";
+      }
+      else if (entry.mySha256 != null) {
+         jarAttr = "sha256";
+      }
+      if (jarAttr != null && !isJar) {
+         throw new IOException (
+            "Attribute '"+jarAttr+"' only supported for jar files, line "+
+            lineno);
+      }
+      if (entry.myOnDemand && entry.mySysType == null) {
+         throw new IOException (
+            "Attribute 'ondemand' requires a system specifier, line "+lineno);
+      }
+      if (entry.myMavenGroup != null && entry.myUrl != null) {
+         throw new IOException (
+            "Attributes 'maven' and 'url' can't both be given, line "+lineno);
+      }
+      if ((entry.myMavenGroup != null || entry.myUrl != null) &&
+          entry.mySha256 == null) {
+         throw new IOException (
+            "Attribute '"+(entry.myUrl != null ? "url" : "maven")+
+            "' requires a 'sha256' attribute, line "+lineno);
+      }
+      if (entry.myMavenGroup != null && getMavenCoordinates (name) == null) {
+         throw new IOException (
+            "Jar file name '"+name+"' has no version, as required by "+
+            "attribute 'maven', line "+lineno);
+      }
+   }
+
+   /**
+    * Reads one line of a library or obsolete list. Each line contains a
+    * library name, optionally preceded by a system specifier and followed
+    * by attributes (see {@link LibraryEntry}). The character '#' comments
+    * out the rest of the line.
+    */
+   protected void readLine (String line, int lineno, boolean obsolete)
+      throws IOException {
+
+      int cidx = line.indexOf ('#');
+      if (cidx != -1) {
+         line = line.substring (0, cidx);
+      }
+      line = line.trim();
+      if (line.length() == 0) {
+         return; // empty line
+      }
+      String[] toks = line.split ("\\s+");
       String word1 = null;
       String word2 = null;
-      String linkName = null;
-
-      rtok.nextToken();
-      int lineno = rtok.lineno();
-      while (rtok.ttype != ReaderTokenizer.TT_EOF &&
-             rtok.ttype != ReaderTokenizer.TT_EOL) {
-         if (rtok.lineno() != lineno) {
-            // a comment consumes the end of its line, so a token on a later
-            // line belongs to the next line
-            rtok.pushBack();
-            break;
+      int k = 0;
+      for ( ; k<toks.length && !isAttribute(toks[k]); k++) {
+         if (word1 == null) {
+            word1 = toks[k];
          }
-         if (linkName != null) {
-            throw new IOException ("Unexpected token "+rtok);
-         }
-         if (word1 != null && rtok.tokenIsWord() &&
-             rtok.sval.equals ("link")) {
-            // link attribute, of the form link=<name>
-            rtok.nextToken();
-            if (rtok.ttype != '=' || rtok.lineno() != lineno) {
-               throw new IOException (
-                  "Expected '=' after 'link', line "+lineno);
-            }
-            rtok.nextToken();
-            if (!rtok.tokenIsWord() || rtok.lineno() != lineno) {
-               throw new IOException (
-                  "Expected link name after 'link=', line "+lineno);
-            }
-            linkName = rtok.sval;
-         }
-         else if (word1 == null && rtok.tokenIsWord()) {
-            word1 = rtok.sval;
-         }
-         else if (word2 == null && rtok.tokenIsWord()) {
-            word2 = rtok.sval;
+         else if (word2 == null) {
+            word2 = toks[k];
          }
          else {
-            throw new IOException ("Unexpected token "+rtok);
+            throw new IOException (
+               "Unexpected token '"+toks[k]+"', line "+lineno);
          }
-         rtok.nextToken();
       }
       if (word1 == null) {
-         return; // empty line
+         throw new IOException (
+            "Attribute '"+toks[0]+"' must follow a library name, line "+
+            lineno);
       }
       SystemType sysType = null;
       String name = word1;
@@ -791,16 +1330,19 @@ public class LibraryInstaller {
          }
          name = word2;
       }
-      if (linkName != null) {
-         if (obsolete || name.endsWith (".jar")) {
+      LibraryEntry entry = new LibraryEntry (name);
+      entry.mySysType = sysType;
+      for ( ; k<toks.length; k++) {
+         if (!isAttribute (toks[k])) {
             throw new IOException (
-               "Link not allowed for '"+name+"', line "+lineno);
+               "Unexpected token '"+toks[k]+"', line "+lineno);
          }
-         if (!NativeLibraryManager.isValidLinkName (name, linkName)) {
+         if (obsolete) {
             throw new IOException (
-               "Invalid link name '"+linkName+"' for library '"+name+
+               "Attributes not allowed for obsolete library '"+name+
                "', line "+lineno);
          }
+         parseAttribute (entry, toks[k], lineno);
       }
       if (obsolete) {
          if (sysType == null ||
@@ -814,13 +1356,16 @@ public class LibraryInstaller {
                "Wildcard not allowed in library name '"+name+
                "', line "+lineno);
          }
+         checkAttributes (entry, lineno);
          if (name.endsWith (".jar")) {
             myAllJarnames.add (name);
             if (sysType == null) {
                myClasspathJarnames.add (name);
             }
          }
-         maybeAddLibrary (name, sysType, linkName);
+         if (maybeAddLibrary (name, sysType, entry.myLinkName)) {
+            myEntries.put (name, entry);
+         }
       }
    }
 
@@ -1042,23 +1587,19 @@ public class LibraryInstaller {
    }
 
    private void readFile (File file, boolean obsolete) throws IOException {
-      ReaderTokenizer rtok = null;
+      BufferedReader reader;
       if (file == null) {
          // open from standard input
-         rtok = new ReaderTokenizer (new InputStreamReader (System.in));
+         reader = new BufferedReader (new InputStreamReader (System.in));
       }
       else {
-         rtok = new ReaderTokenizer (
-            new BufferedReader (new FileReader (file)));
-         rtok.setResourceName (file.toString());
+         reader = new BufferedReader (new FileReader (file));
       }
-      
       try {
-         rtok.wordChars (".-*");
-         rtok.eolIsSignificant (true);
-         while (rtok.nextToken() != ReaderTokenizer.TT_EOF) {
-            rtok.pushBack();
-            readLine (rtok, obsolete);
+         String line;
+         int lineno = 0;
+         while ((line = reader.readLine()) != null) {
+            readLine (line, ++lineno, obsolete);
          }
       }
       catch (Exception e) {
@@ -1072,8 +1613,8 @@ public class LibraryInstaller {
          }
       }
       finally {
-         if (rtok != null) {
-            rtok.close();
+         if (file != null) {
+            reader.close();
          }
       }
    }
